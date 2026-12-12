@@ -3,14 +3,22 @@ import { GamepadInput } from '../player/gamepad';
 import { InputManager } from '../player/input';
 import { DEFAULT_KEYMAP, KEY_HELP, physicalCode } from '../player/keymap';
 import { type GameSummary, deleteGame, gameId, listGames, loadGame, saveGame, touchGame } from '../player/library';
+import { isPacked } from '../player/pack';
 import { GamePlayer, inspectJar } from '../player/player';
+import {
+  applySaveFile,
+  buildAppSave,
+  buildBackup,
+  describeSize,
+  downloadSaveFile,
+  findAppFor,
+  jarBytesOf,
+  parseSaveFile,
+} from '../player/saveio';
 import { h, toast } from './dom';
-import { initLocale, tr } from '../i18n';
 import { TouchControls } from './touch';
 
-initLocale();
-
-const TOUCH_PREF_KEY = 'j2me-web-player:touch-controls';
+const TOUCH_PREF_KEY = 'j2me-web:touch-controls';
 
 function prefersTouch(): boolean {
   try {
@@ -24,6 +32,8 @@ function prefersTouch(): boolean {
 
 export class App {
   private player: GamePlayer | null = null;
+  /** 当前游戏的原始 jar 字节，导出存档时要用（JarFile 本身不保留原字节）。 */
+  private currentJarBytes: Uint8Array = new Uint8Array();
   private teardown: Array<() => void> = [];
 
   constructor(private readonly root: HTMLElement) {}
@@ -46,9 +56,9 @@ export class App {
     const dropzone = h(
       'div',
       { class: 'dropzone' },
-      h('button', { class: 'btn primary', text: tr('open_jar'), on: { click: () => fileInput.click() } }),
-      h('div', { text: tr('drop_hint') }),
-      h('small', { text: tr('privacy_hint') }),
+      h('button', { class: 'btn primary', text: '打开 .jar', on: { click: () => fileInput.click() } }),
+      h('div', { text: '或把游戏文件拖到这里' }),
+      h('small', { text: '文件不会上传到服务器 —— 游戏和存档只保存在这个浏览器里。' }),
       fileInput,
     );
     for (const type of ['dragenter', 'dragover'] as const) {
@@ -75,10 +85,11 @@ export class App {
           'header',
           { class: 'brand' },
           h('img', { attrs: { src: '/icon.svg', alt: '' } }),
-          h('div', {}, h('h1', { text: 'J2ME Web Player' }), h('p', { text: tr('tagline') })),
+          h('div', {}, h('h1', { text: 'J2ME Web Player' }), h('p', { text: '手机上的 Java 游戏（J2ME）—— 在电脑和手机浏览器里直接玩' })),
         ),
         dropzone,
-        h('h2', { class: 'section-title', text: tr('my_games') }),
+        this.buildBackupBar(),
+        h('h2', { class: 'section-title', text: '我的游戏' }),
         list,
       ),
     );
@@ -93,7 +104,7 @@ export class App {
       /* IndexedDB unavailable (private mode) */
     }
     if (!games.length) {
-      list.replaceChildren(h('p', { class: 'empty', text: tr('empty_hint') }));
+      list.replaceChildren(h('p', { class: 'empty', text: '这里还是空的。打开一个 .jar 文件，游戏就会出现在这里。' }));
       return;
     }
     list.replaceChildren(
@@ -109,7 +120,7 @@ export class App {
             h('button', {
               class: 'btn icon danger',
               text: '✕',
-              attrs: { title: tr('delete_title'), 'aria-label': tr('delete_title') },
+              attrs: { title: '从列表中删除', 'aria-label': '删除' },
               on: {
                 click: async () => {
                   await deleteGame(game.id);
@@ -117,7 +128,7 @@ export class App {
                 },
               },
             }),
-            h('button', { class: 'btn primary', text: tr('play'), on: { click: () => void this.playStored(game.id) } }),
+            h('button', { class: 'btn primary', text: '开始游戏', on: { click: () => void this.playStored(game.id) } }),
           ),
         ),
       ),
@@ -144,14 +155,14 @@ export class App {
       }).catch(() => undefined);
       this.play(bytes, file.name);
     } catch (e) {
-      toast(`${tr('toast_cannot_open')}${e instanceof Error ? e.message : e}`);
+      toast(`无法打开文件：${e instanceof Error ? e.message : e}`);
     }
   }
 
   private async playStored(id: string): Promise<void> {
     const record = await loadGame(id);
     if (!record) {
-      toast(tr('toast_not_found'));
+      toast('找不到游戏');
       return;
     }
     void touchGame(id);
@@ -163,11 +174,12 @@ export class App {
 
   play(bytes: Uint8Array, fileName: string): void {
     this.stopPlayer();
+    this.currentJarBytes = bytes;
     let player: GamePlayer;
     try {
       player = new GamePlayer(bytes, fileName, { onHalt: (reason, message) => this.showHalt(reason, message, bytes, fileName) });
     } catch (e) {
-      toast(`${tr('toast_cannot_start')}${e instanceof Error ? e.message : e}`);
+      toast(`无法启动游戏：${e instanceof Error ? e.message : e}`);
       return;
     }
     this.player = player;
@@ -197,13 +209,13 @@ export class App {
     const touchBtn = h('button', {
       class: 'btn icon',
       text: '🎮',
-      attrs: { title: tr('onscreen_keys'), 'aria-label': tr('onscreen_keys') },
+      attrs: { title: '屏幕按键', 'aria-label': '屏幕按键' },
       on: { click: () => setTouch(!view.classList.contains('touch'), true) },
     });
     const fullscreenBtn = h('button', {
       class: 'btn icon',
       text: '⛶',
-      attrs: { title: tr('fullscreen'), 'aria-label': tr('fullscreen') },
+      attrs: { title: '全屏', 'aria-label': '全屏' },
       on: {
         click: () => {
           if (document.fullscreenElement) void document.exitFullscreen();
@@ -216,9 +228,12 @@ export class App {
       h(
         'div',
         { class: 'player-bar' },
-        h('button', { class: 'btn icon', text: '←', attrs: { title: tr('back_to_list'), 'aria-label': tr('back_label') }, on: { click: () => void this.showLibrary() } }),
+        // 打包模式下没有「游戏列表」可回退，渲染这个按钮只会跳到
+        // 一个只能上传 jar 的空页面，纯属多余
+        isPacked() ? null : h('button', { class: 'btn icon', text: '←', attrs: { title: '返回游戏列表', 'aria-label': '返回' }, on: { click: () => void this.showLibrary() } }),
         h('div', { class: 'player-title', text: player.info.name }),
-        h('button', { class: 'btn icon', text: '⌨', attrs: { title: tr('controls'), 'aria-label': tr('controls') }, on: { click: () => this.showKeys(stage, player) } }),
+        h('button', { class: 'btn icon', text: '⇅', attrs: { title: '存档导入导出', 'aria-label': '存档' }, on: { click: () => this.showSaveMenu(stage, player) } }),
+        h('button', { class: 'btn icon', text: '⌨', attrs: { title: '操作说明', 'aria-label': '操作说明' }, on: { click: () => this.showKeys(stage, player) } }),
         touchBtn,
         fullscreenBtn,
       ),
@@ -234,7 +249,12 @@ export class App {
     this.teardown.push(() => touch.destroy(), () => gamepad.destroy());
     this.attachKeyboard(player, input);
     this.attachScaling(player, stage);
-    void player.prepareImages().then(() => player.start());
+    // JPEG 像素必须在 MIDlet 启动前解码完（浏览器异步 vs MIDP 同步 API）。
+    // 解码失败也不阻断启动：createImage 会退化成同尺寸白图。
+    player
+      .prepareImages()
+      .catch((e) => console.warn('[j2me] JPEG 预解码失败：', e))
+      .finally(() => player.start());
   }
 
   private stopPlayer(): void {
@@ -295,9 +315,163 @@ export class App {
       h(
         'div',
         { class: 'overlay-card' },
-        h('h2', { text: tr('controls') }),
+        h('h2', { text: '操作说明' }),
         h('div', { class: 'keys' }, ...rows.flatMap(([key, action]) => [h('kbd', { text: key }), h('span', { text: action })])),
-        h('div', { class: 'row' }, h('button', { class: 'btn primary', text: tr('got_it'), on: { click: () => overlay.remove() } })),
+        h('div', { class: 'row' }, h('button', { class: 'btn primary', text: '知道了', on: { click: () => overlay.remove() } })),
+      ),
+    );
+    stage.append(overlay);
+  }
+
+  /**
+   * 全量备份条：两个按钮，不问用户任何选项。
+   * 「备份全部」把所有游戏的进度 + jar 写进一个文件；
+   * 「恢复备份」读回来，文件里有几个游戏就写几个。
+   */
+  private buildBackupBar(): HTMLElement {
+    const input = h('input', { attrs: { type: 'file', accept: '.jsav,application/json' } }) as HTMLInputElement;
+    input.addEventListener('change', () => {
+      const file = input.files?.[0];
+      input.value = '';
+      if (file) void this.restoreBackup(file);
+    });
+
+    return h(
+      'div',
+      { class: 'backup-bar' },
+      h('span', { class: 'hint', text: '存档只存在这个浏览器里。换设备或清缓存前先备份。' }),
+      h(
+        'div',
+        { class: 'row' },
+        h('button', { class: 'btn', text: '恢复备份', on: { click: () => input.click() } }),
+        h('button', { class: 'btn primary', text: '备份全部', on: { click: () => void this.exportBackup() } }),
+      ),
+      input,
+    );
+  }
+
+  private async exportBackup(): Promise<void> {
+    try {
+      const games = await listGames();
+      const withBytes = await Promise.all(
+        games.map(async (g) => {
+          const record = await loadGame(g.id);
+          return record ? { game: { name: g.name, vendor: g.vendor, fileName: g.fileName }, storageId: `${g.vendor}|${g.name}`, bytes: new Uint8Array(record.bytes) } : null;
+        }),
+      );
+      const file = buildBackup(withBytes.filter((x) => x !== null));
+      if (!file.apps.length) {
+        toast('还没有可备份的内容');
+        return;
+      }
+      downloadSaveFile(file, 'j2me-web');
+      toast(`已备份 ${file.apps.length} 个游戏的进度`);
+    } catch (e) {
+      toast(`备份失败：${e instanceof Error ? e.message : e}`);
+    }
+  }
+
+  private async restoreBackup(file: File): Promise<void> {
+    try {
+      const parsed = parseSaveFile(await file.text());
+      const report = applySaveFile(parsed, undefined, false);
+      // 存档里带了 jar 而库里没有的游戏，直接放进去——
+      // 否则恢复了进度却还得自己再找一遍 jar，等于没恢复
+      const existing = new Set((await listGames()).map((g) => g.id));
+      let added = 0;
+      for (const app of parsed.apps) {
+        const bytes = jarBytesOf(app);
+        if (!bytes) continue;
+        const id = await gameId(bytes.buffer as ArrayBuffer);
+        if (existing.has(id)) continue;
+        await saveGame({
+          id,
+          fileName: app.fileName,
+          name: app.name,
+          vendor: app.vendor,
+          size: bytes.length,
+          addedAt: file.lastModified || Date.now(),
+          lastPlayedAt: Date.now(),
+          iconDataUrl: null,
+          bytes: bytes.buffer as ArrayBuffer,
+        });
+        added += 1;
+      }
+      toast(`已恢复 ${report.apps} 个游戏的进度（写入 ${report.written} 项${report.skipped ? `，跳过 ${report.skipped} 项已有进度` : ''}${added ? `，新增 ${added} 个游戏` : ''}）`);
+      await this.showLibrary();
+    } catch (e) {
+      toast(`恢复失败：${e instanceof Error ? e.message : e}`);
+    }
+  }
+
+  /**
+   * 游戏内的存档菜单。
+   *
+   * 导出是自包含的 `.jsav`：jar + 进度 + 触摸偏好，可以把游戏连同
+   * 进度一起发给别人。导入能读单游戏存档，也能读全量备份——
+   * 文件里有几个游戏就写几个，所以这里不用问用户。
+   */
+  private showSaveMenu(stage: HTMLElement, player: GamePlayer): void {
+    const statusEl = h('div', { class: 'hint' });
+    const setStatus = (text: string) => {
+      statusEl.textContent = text;
+    };
+
+    const doExport = () => {
+      try {
+        const bytes = this.currentJarBytes;
+        const file = buildAppSave({ name: player.info.name, vendor: player.info.vendor, fileName: bytes.length ? `${player.info.name}.jar` : 'unknown.jar' }, player.storageId, bytes);
+        downloadSaveFile(file, player.info.name);
+        setStatus(`已导出 ${Object.keys(file.apps[0].rms).length} 个记录库${bytes.length ? `，含游戏本体 ${describeSize(bytes.length)}` : ''}。`);
+      } catch (e) {
+        setStatus(`导出失败：${(e as Error).message}`);
+      }
+    };
+
+    const doImport = async (file: File, overwrite: boolean) => {
+      try {
+        const parsed = parseSaveFile(await file.text());
+        const mine = findAppFor(parsed, player.info.name, player.info.vendor);
+        if (!mine && parsed.apps.length === 1) {
+          setStatus(`这个存档属于《${parsed.apps[0].name}》（${parsed.apps[0].vendor || '未知厂商'}），与当前游戏不同，仍会写回但可能读不出来。`);
+        }
+        const report = applySaveFile(parsed, player.storageId, overwrite);
+        setStatus(`导入完成：${report.apps} 个游戏，写入 ${report.written} 项${report.skipped ? `，跳过 ${report.skipped} 项已有进度` : ''}。重启游戏后生效。`);
+      } catch (e) {
+        setStatus(`导入失败：${(e as Error).message}`);
+      }
+    };
+
+    const fileInput = h('input', { attrs: { type: 'file', accept: '.jsav,application/json' } }) as HTMLInputElement;
+    const overwriteInput = h('input', { attrs: { type: 'checkbox' } }) as HTMLInputElement;
+    fileInput.addEventListener('change', () => {
+      const f = fileInput.files?.[0];
+      if (f) void doImport(f, overwriteInput.checked);
+    });
+
+    const overlay = h(
+      'div',
+      { class: 'overlay', on: { click: (e: MouseEvent) => e.target === overlay && overlay.remove() } },
+      h(
+        'div',
+        { class: 'overlay-card' },
+        h('h2', { text: '存档' }),
+        h('p', { class: 'hint', text: '导出得到一个 .jsav 文件，含游戏本体和全部进度，可以自己留底，也可以发给同一个人直接玩。' }),
+        h(
+          'div',
+          { class: 'row' },
+          h('button', { class: 'btn primary', text: '导出存档', on: { click: doExport } }),
+          h('button', { class: 'btn', text: '导入存档…', on: { click: () => fileInput.click() } }),
+        ),
+        h(
+          'label',
+          { class: 'hint row' },
+          overwriteInput,
+          h('span', { text: '覆盖同名记录（默认只补空缺，保护当前进度）' }),
+        ),
+        fileInput,
+        statusEl,
+        h('div', { class: 'row' }, h('button', { class: 'btn', text: '关闭', on: { click: () => overlay.remove() } })),
       ),
     );
     stage.append(overlay);
@@ -313,13 +487,13 @@ export class App {
         h(
           'div',
           { class: 'overlay-card' },
-          h('h2', { text: reason === 'exit' ? tr('game_exited') : tr('game_crashed') }),
+          h('h2', { text: reason === 'exit' ? '游戏已关闭' : '游戏崩溃了' }),
           reason === 'error' && message ? h('pre', { text: message }) : null,
           h(
             'div',
             { class: 'row' },
-            h('button', { class: 'btn', text: tr('to_list'), on: { click: () => void this.showLibrary() } }),
-            h('button', { class: 'btn primary', text: tr('restart'), on: { click: () => this.play(bytes, fileName) } }),
+            isPacked() ? null : h('button', { class: 'btn', text: '返回列表', on: { click: () => void this.showLibrary() } }),
+            h('button', { class: 'btn primary', text: '重新启动', on: { click: () => this.play(bytes, fileName) } }),
           ),
         ),
       ),

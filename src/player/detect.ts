@@ -37,6 +37,7 @@ export function detectScreenSize(jar: JarFile, fileName = ''): ScreenSize {
       if (HEIGHT_FOR_WIDTH[w]) widths.set(w, (widths.get(w) ?? 0) + 1);
       continue;
     }
+    // jpg 背景图也能反映屏幕分辨率：SOF 标记同步可读，不用解码像素。
     if ((lower.endsWith('.jpg') || lower.endsWith('.jpeg')) && isJpeg(bytes)) {
       const size = jpegSize(bytes);
       if (size && HEIGHT_FOR_WIDTH[size.width]) widths.set(size.width, (widths.get(size.width) ?? 0) + 1);

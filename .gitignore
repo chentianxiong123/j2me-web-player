@@ -1,8 +1,7 @@
 node_modules
 dist
-.vercel
-.claude
-.env*
 *.local
-*.jar
-*.jad
+.DS_Store
+
+# 实验目录里的游戏 jar 是商业作品，不能进仓库
+experiments/**/games/*.jar
